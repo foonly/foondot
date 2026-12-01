@@ -14,6 +14,11 @@ fi
 # Remove 'v' prefix if present
 VERSION=${VERSION#v}
 
+if [[ ! "$VERSION" =~ ^[0-9A-Za-z._+-]+$ ]]; then
+    echo "Error: Invalid version format: $VERSION"
+    exit 1
+fi
+
 # Find the project root directory to allow running from anywhere
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -27,16 +32,15 @@ fi
 # Download the source tarball to calculate the checksum
 SOURCE_URL="https://github.com/foonly/foondot/archive/refs/tags/v${VERSION}.tar.gz"
 TEMP_FILE=$(mktemp)
+trap 'rm -f "$TEMP_FILE"' EXIT
 
 echo "Downloading ${SOURCE_URL}..."
 if ! curl -sSLf "$SOURCE_URL" -o "$TEMP_FILE"; then
     echo "Error: Failed to download source from $SOURCE_URL"
-    rm -f "$TEMP_FILE"
     exit 1
 fi
 
 SHA256=$(sha256sum "$TEMP_FILE" | awk '{ print $1 }')
-rm -f "$TEMP_FILE"
 
 if [ -z "$SHA256" ]; then
     echo "Error: Failed to calculate SHA256 sum"

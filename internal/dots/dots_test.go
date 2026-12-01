@@ -365,3 +365,87 @@ func TestLinkReturnsFailures(t *testing.T) {
 		t.Errorf("all linked: unexpected error %v", err)
 	}
 }
+
+func TestBackupPathStopsOnError(t *testing.T) {
+	l, home, _ := setupHome(t)
+	// A regular file where a parent directory of the backup path would need to be,
+	// so Lstat on the child returns ENOTDIR (IsFailed, not NotExists).
+	blocker := filepath.Join(l.backupDir, home, ".config")
+	writeFile(t, blocker)
+
+	if _, err := l.backupPath(filepath.Join(home, ".config", "app")); err == nil {
+		t.Error("expected an error when backup path cannot be accessed")
+	}
+}
+
+func TestFilterDotsWildcardSkipsGit(t *testing.T) {
+	l, _, dotfilesDir := setupHome(t)
+	mkdir(t, filepath.Join(dotfilesDir, ".git"))
+	writeFile(t, filepath.Join(dotfilesDir, "bashrc"))
+
+	got, complete := l.filterDots([]config.Item{{Source: "/*", Target: ".config"}})
+
+	if !complete {
+		t.Error("expected complete result")
+	}
+	if len(got) != 1 || got[0].Source != "bashrc" || got[0].Target != ".config/bashrc" {
+		t.Errorf("got %+v, want only bashrc without .git", got)
+	}
+}
+
+func TestHandleDotForceInvalidSourceKeepsTarget(t *testing.T) {
+	l, home, dotfilesDir := setupHome(t)
+	l.force = true
+
+	// 1. Existing symlink with missing source must not be deleted.
+	existingDest := filepath.Join(home, "elsewhere")
+	writeFile(t, existingDest)
+	linkTarget := filepath.Join(home, ".link")
+	symlink(t, existingDest, linkTarget)
+	if _, err := l.handleDot(config.Item{Source: "missing", Target: ".link"}); err == nil {
+		t.Error("missing source with existing symlink: expected an error")
+	}
+	if !linksTo(linkTarget, existingDest) {
+		t.Error("existing symlink was modified despite missing source")
+	}
+
+	// 2. Existing file with symlink source must not be backed up or removed.
+	symSource := filepath.Join(dotfilesDir, "symlinks-source")
+	symlink(t, existingDest, symSource)
+	fileTarget := filepath.Join(home, ".file")
+	writeContent(t, fileTarget, "important")
+	if _, err := l.handleDot(config.Item{Source: "symlinks-source", Target: ".file"}); err == nil {
+		t.Error("symlink source with existing file: expected an error")
+	}
+	if got := readContent(t, fileTarget); got != "important" {
+		t.Errorf("existing file was touched despite invalid source: %q", got)
+	}
+
+	// 3. Existing symlink already pointing to source is left intact under -f.
+	validSource := filepath.Join(dotfilesDir, "bashrc")
+	writeFile(t, validSource)
+	alreadyTarget := filepath.Join(home, ".bashrc")
+	symlink(t, validSource, alreadyTarget)
+	linked, err := l.handleDot(config.Item{Source: "bashrc", Target: ".bashrc"})
+	if linked || err != nil {
+		t.Errorf("already linked with -f: got (%v, %v), want (false, nil)", linked, err)
+	}
+	if !linksTo(alreadyTarget, validSource) {
+		t.Error("already valid symlink was broken")
+	}
+}
+
+func TestCleanTargetsKeepsInaccessibleLinkTracked(t *testing.T) {
+	l, home, _ := setupHome(t)
+	// Parent is a regular file, so Lstat on the child returns ENOTDIR (IsFailed).
+	writeFile(t, filepath.Join(home, "blocker"))
+	unreadable := filepath.Join(home, "blocker", "link")
+	l.tracked = []string{unreadable}
+
+	if ok := l.cleanTargets(nil); ok {
+		t.Error("expected cleanTargets to report failure for inaccessible tracked link")
+	}
+	if !slices.Equal(l.tracked, []string{unreadable}) {
+		t.Errorf("inaccessible link was untracked: %v", l.tracked)
+	}
+}

@@ -33,14 +33,18 @@ type Item struct {
 
 // Config represents the application's configuration settings.
 type Config struct {
-	Dotfiles     string `toml:"dotfiles"      comment:"Path to your dotfiles relative to your $HOME directory"`
+	Dotfiles     string `toml:"dotfiles"      comment:"Path to your dotfiles relative to your $HOME directory or absolute"`
 	Color        bool   `toml:"color"         comment:"Enable color output"`
 	SyncStrategy string `toml:"sync_strategy" comment:"Strategy for resolving git conflicts (manual, local, remote)"`
 	Dots         []Item `toml:"dots"          comment:"A dot entry representing a symlink, 'source' is relative to 'dotfiles'\nand 'target' shall be relative to $HOME directory or absolute.\nExample:\ndots = [{source = 'bash/bashrc', target = '.bashrc'}]"`
 }
 
 // DotfilesDir returns the absolute path to the dotfiles directory.
+// Absolute paths are used as is, relative paths are relative to the home directory.
 func (c Config) DotfilesDir(home string) string {
+	if filepath.IsAbs(c.Dotfiles) {
+		return filepath.Clean(c.Dotfiles)
+	}
 	return filepath.Join(home, c.Dotfiles)
 }
 
@@ -80,6 +84,28 @@ func validateConfig(cfg Config) error {
 	case "manual", "local", "remote":
 	default:
 		return fmt.Errorf("sync_strategy must be 'manual', 'local' or 'remote', got '%s'", cfg.SyncStrategy)
+	}
+
+	if cfg.Dotfiles == "" {
+		return fmt.Errorf("dotfiles must not be empty")
+	}
+	if clean := filepath.Clean(cfg.Dotfiles); clean == "." || clean == string(filepath.Separator) {
+		return fmt.Errorf("dotfiles must not be %q", cfg.Dotfiles)
+	}
+
+	for i, item := range cfg.Dots {
+		if item.Source == "" {
+			return fmt.Errorf("dots[%d]: source must not be empty", i)
+		}
+		if clean := filepath.Clean(item.Source); clean == "." || clean == string(filepath.Separator) {
+			return fmt.Errorf("dots[%d]: source must not be %q", i, item.Source)
+		}
+		if item.Target == "" {
+			return fmt.Errorf("dots[%d]: target must not be empty", i)
+		}
+		if clean := filepath.Clean(item.Target); clean == "." || clean == string(filepath.Separator) {
+			return fmt.Errorf("dots[%d]: target must not be %q", i, item.Target)
+		}
 	}
 	return nil
 }

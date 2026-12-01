@@ -1,6 +1,6 @@
 # Foondot Code Quality and Security Audit
 
-Audit of foondot 0.12.0 (`59e8ebd`), updated 2026-09-29 after five rounds of fixes. All findings are fixed.
+Initial audit of foondot 0.12.0 (`59e8ebd`), updated 2026-09-29 after five rounds of fixes. Follow-up audit of foondot 1.0.2 (`2905a6f`) on 2026-12-01. All findings are fixed.
 
 ## Summary
 
@@ -250,6 +250,35 @@ The workflow has since been replaced by `.github/workflows/release.yml`, which f
 The README named `link` as the default in one place and `sync` in another. It didn't document `sync_strategy`, and it still said conflicts always abort.
 
 **Fix:** the README names no default command, documents `sync_strategy` and each strategy, and describes the cleanup, config-error and conflict-marker behaviour.
+
+## Follow-up Audit (v1.0.2, 2026-12-01)
+
+Follow-up audit after the `v1.0.1` (local commits without remote/upstream) and `v1.0.2` (temporary worktree rebase) changes. All 11 findings are fixed and covered by tests.
+
+| # | Finding | Severity | Status |
+|---|---------|----------|--------|
+| 22 | Infinite loop in `backupPath` on `ENOTDIR` / permission errors | High | Fixed |
+| 23 | Missing config validation for empty/root `dotfiles`, `source`, `target`, and `source = "/*"` | High | Fixed |
+| 24 | `link -f` removes or backs up targets before validating `source` | High | Fixed |
+| 25 | `resolveRebase` fails on modify/delete conflicts | Medium | Fixed |
+| 26 | `checkConflictMarkers` skips typechanged (`T`) and copied (`C`) files | Medium | Fixed |
+| 27 | `planRemote` skips fetching an unfetched upstream and allows detached-HEAD commits without a remote | Medium | Fixed |
+| 28 | `resolveRebase` can silently discard `continueErr` | Medium | Fixed |
+| 29 | `ContainsConflictMarkers` ignores marker order and buffers entire files twice | Low | Fixed |
+| 30 | `sync -n` and CLI flag edge cases (`-f` on sync, `-v` with extra args, unpushed commits, dry-run config creation) | Low | Fixed |
+| 31 | Minor error-handling, stdout/stderr, and pathspec inconsistencies | Low | Fixed |
+| 32 | Build, CI, and AUR packaging issues (`Makefile`, PR checks, `PKGBUILD`, `update-aur.sh`) | Low | Fixed |
+
+### Key Fixes
+
+- **`backupPath` termination (#22):** Returns `(string, error)` and fails immediately on `utils.IsFailed` instead of looping forever. Test: `TestBackupPathStopsOnError`.
+- **Config path validation & wildcard `.git` skip (#23):** `validateConfig` rejects empty, `.`, and `/` values for `dotfiles`, `source`, and `target`; `DotfilesDir` supports absolute paths; wildcard expansion skips `.git`. Tests: `TestValidateConfigPaths`, `TestDotfilesDirAbsolute`, `TestFilterDotsWildcardSkipsGit`.
+- **Source validation before target mutation (#24):** `prepareTargetSource` validates `source` before touching `target` and avoids recreating an already-correct symlink under `-f`. Test: `TestHandleDotForceInvalidSourceKeepsTarget`.
+- **Modify/delete conflict resolution (#25, #28):** `resolveRebase` inspects unmerged index stages via `git ls-files -u -z` and uses `git rm -f --` when the chosen side deleted the file; non-nil `continueErr` is returned if the loop terminates with an error. Test: `TestSyncConflictModifyDelete`.
+- **Conflict-marker detection (#26, #29):** `checkConflictMarkers` checks `T` and `C` statuses; `ContainsConflictMarkers` streams lines with `bufio.Reader` and enforces `<<<<<<<` → `=======` → `>>>>>>>` order. Tests: `TestCheckConflictMarkers`, `TestContainsConflictMarkers`.
+- **Remote planning & detached HEAD (#27):** `planRemote` checks `symbolic-ref HEAD` before checking remotes; `Sync` fetches whenever an upstream is configured before deciding whether `@{upstream}` exists. Tests: `TestSyncUnfetchedUpstream`, `TestSyncDetachedHeadWithoutRemote`.
+- **Dry-run, CLI & cleanup polish (#30, #31):** `showPending` filters `AD` entries before printing and reports unpushed local commits; `sync -n` never writes a default config; `-f` is rejected on `sync` and extra args on `-v`; `-cc` applies before usage errors; `cleanTargets` keeps inaccessible links tracked; worktree cleanup failures go to stderr; `ls-tree`/`ls-files` use `--literal-pathspecs`. Tests: `TestSyncDryRunUnpushedCommits`, `TestSyncDryRunOnlyStagedThenDeleted`, `TestRunUsage`, `TestCleanTargetsKeepsInaccessibleLinkTracked`.
+- **Build, CI & AUR (#32):** `Makefile` tracks all Go sources and runs `go test -race`; `install` depends on `foondot`; `.github/workflows/release.yml` runs a least-privilege `test` job on `pull_request` and passes outputs via `env:`; `aur/PKGBUILD` builds statically with `-trimpath` and `v${pkgver}`; `aur/update-aur.sh` validates `$VERSION` and cleans up its temp file via `trap`.
 
 ## Known limitations
 

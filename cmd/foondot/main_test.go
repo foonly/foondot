@@ -57,6 +57,9 @@ func TestRunUsage(t *testing.T) {
 		{"unknown flag", []string{"-x"}, 2},
 		{"unknown flag after command", []string{"link", "-x"}, 2},
 		{"dry run of link", []string{"link", "-n"}, 2},
+		{"force on sync", []string{"sync", "-f"}, 2},
+		{"version with command", []string{"-v", "bogus"}, 2},
+		{"dry run missing default config", []string{"sync", "-n"}, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

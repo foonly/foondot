@@ -81,10 +81,14 @@ func Sync(dotfilesDir string, opts Options) error {
 	}
 
 	// 3. Pull remote changes, rebasing the local commits onto them to avoid merge commits.
-	if !remote.pull {
+	if !remote.hasUpstream {
 		utils.PrintValue("Skipping pull", remote.reason)
-	} else if err := pull(dotfilesDir, opts.Strategy); err != nil {
-		return err
+	} else {
+		hasUpstreamRef, err := pull(dotfilesDir, opts.Strategy)
+		if err != nil {
+			return err
+		}
+		remote.pull = hasUpstreamRef
 	}
 
 	// 4. Push the local commits to the remote repository.
@@ -137,23 +141,36 @@ func hasHEAD(dir string) bool {
 
 // remotePlan says whether sync pulls from and pushes to the remote.
 type remotePlan struct {
-	pull bool
-	push bool
+	// hasUpstream is true when the current branch has an upstream configured,
+	// even if the remote-tracking ref has not been fetched or created yet.
+	hasUpstream bool
+	pull        bool
+	push        bool
 	// reason explains why pulling or pushing is skipped.
 	reason string
 }
 
 // planRemote decides whether sync can pull and push:
+//   - HEAD must be on a branch, even when there is no remote.
 //   - Without any remote, or if the current branch has no upstream branch,
 //     sync only commits locally.
-//   - If the upstream branch is configured but doesn't exist yet, e.g. after
-//     cloning an empty repository, there is nothing to pull, but pushing creates it.
+//   - If the upstream branch is configured but doesn't exist locally yet, e.g.
+//     after cloning an empty repository, sync still fetches before deciding
+//     whether there is anything to pull, and pushing creates it if needed.
 //
 // An error is returned if HEAD is not on a branch, or if git fails.
 func planRemote(dir string) (remotePlan, error) {
-	cmd := exec.Command("git", "remote")
+	cmd := exec.Command("git", "symbolic-ref", "--short", "-q", "HEAD")
 	cmd.Dir = dir
 	out, err := gitOutput(cmd)
+	if err != nil {
+		return remotePlan{}, fmt.Errorf("HEAD is not on a branch, check out a branch before syncing: %w", err)
+	}
+	branch := strings.TrimSpace(string(out))
+
+	cmd = exec.Command("git", "remote")
+	cmd.Dir = dir
+	out, err = gitOutput(cmd)
 	if err != nil {
 		return remotePlan{}, fmt.Errorf("failed to list git remotes: %w", err)
 	}
@@ -161,14 +178,6 @@ func planRemote(dir string) (remotePlan, error) {
 	if len(remotes) == 0 {
 		return remotePlan{reason: "no git remote is configured"}, nil
 	}
-
-	cmd = exec.Command("git", "symbolic-ref", "--short", "-q", "HEAD")
-	cmd.Dir = dir
-	out, err = gitOutput(cmd)
-	if err != nil {
-		return remotePlan{}, fmt.Errorf("HEAD is not on a branch, check out a branch before syncing: %w", err)
-	}
-	branch := strings.TrimSpace(string(out))
 
 	hasUpstream, err := hasGitConfig(dir, "branch."+branch+".remote")
 	if err == nil && hasUpstream {
@@ -191,9 +200,9 @@ func planRemote(dir string) (remotePlan, error) {
 	cmd = exec.Command("git", "rev-parse", "--verify", "-q", "@{upstream}")
 	cmd.Dir = dir
 	if err := cmd.Run(); err != nil {
-		return remotePlan{push: true, reason: "the upstream branch doesn't exist yet"}, nil
+		return remotePlan{hasUpstream: true, push: true, reason: "the upstream branch doesn't exist yet"}, nil
 	}
-	return remotePlan{pull: true, push: true}, nil
+	return remotePlan{hasUpstream: true, pull: true, push: true}, nil
 }
 
 // hasGitConfig reports whether a git config key is set.
@@ -217,7 +226,25 @@ func showPending(dir string, remote remotePlan) error {
 	if err != nil {
 		return fmt.Errorf("failed to get git status: %w", err)
 	}
-	if len(changes) == 0 {
+	var visible []Change
+	for _, change := range changes {
+		if deletedInWorktree(change.Status) && strings.HasPrefix(change.Status, "A") {
+			// Staged, then deleted again: staging everything leaves nothing to commit.
+			continue
+		}
+		visible = append(visible, change)
+	}
+	if len(visible) == 0 {
+		if remote.push {
+			unpushed, err := hasUnpushedCommits(dir, remote)
+			if err != nil {
+				return err
+			}
+			if unpushed {
+				utils.PrintMessage("No uncommitted local changes, but sync would push existing local commits.")
+				return nil
+			}
+		}
 		utils.PrintMessage("No local changes to sync.")
 		return nil
 	}
@@ -227,11 +254,8 @@ func showPending(dir string, remote remotePlan) error {
 	} else {
 		utils.PrintMessage("Sync would commit these local changes, without pushing because " + remote.reason + ":")
 	}
-	for _, change := range changes {
+	for _, change := range visible {
 		switch {
-		case deletedInWorktree(change.Status) && strings.HasPrefix(change.Status, "A"):
-			// Staged, then deleted again: staging everything leaves nothing to commit.
-			continue
 		case deletedInWorktree(change.Status) && change.OldPath != "":
 			utils.PrintValue("  Deleted", change.OldPath)
 		case change.OldPath != "":
@@ -241,7 +265,7 @@ func showPending(dir string, remote remotePlan) error {
 		}
 	}
 
-	return checkConflictMarkers(dir, changes)
+	return checkConflictMarkers(dir, visible)
 }
 
 // describeStatus turns a porcelain status code into a word for listing changes,
@@ -292,12 +316,12 @@ func gitError(err error, output []byte) error {
 	return err
 }
 
-// checkConflictMarkers returns an error if any modified, added or renamed file
-// contains git conflict markers, or can't be checked.
+// checkConflictMarkers returns an error if any modified, added, copied,
+// typechanged or renamed file contains git conflict markers, or can't be checked.
 func checkConflictMarkers(dir string, changes []Change) error {
 	for _, change := range changes {
 		// "?" marks untracked files, which only occur in a dry run, before staging.
-		if !strings.ContainsAny(change.Status, "MAUR?") || deletedInWorktree(change.Status) {
+		if !strings.ContainsAny(change.Status, "MAURTC?") || deletedInWorktree(change.Status) {
 			continue
 		}
 		found, err := utils.ContainsConflictMarkers(filepath.Join(dir, change.Path))
@@ -405,15 +429,31 @@ func resolveRebase(dir string, strategy string) error {
 		}
 
 		// During a rebase:
-		// --ours is the branch we are rebasing onto (remote/upstream)
-		// --theirs is the branch we are moving (local changes)
+		// --ours (stage 2) is the branch we are rebasing onto (remote/upstream)
+		// --theirs (stage 3) is the branch we are moving (local changes)
 		checkoutFlag := "--theirs"
+		desiredStage := "3"
 		if strategy == "remote" {
 			checkoutFlag = "--ours"
+			desiredStage = "2"
 		}
 
 		for _, file := range conflicts {
 			utils.PrintValue("Auto-resolving conflict using "+strategy+" version", file)
+			hasStage, err := hasConflictStage(dir, file, desiredStage)
+			if err != nil {
+				return fmt.Errorf("failed to inspect conflict for %s: %w", file, err)
+			}
+			if !hasStage {
+				// The chosen side deleted the file (modify/delete or delete/delete conflict).
+				rmCmd := exec.Command("git", "rm", "-f", "--", file)
+				rmCmd.Dir = dir
+				if err := runGit(rmCmd); err != nil {
+					return fmt.Errorf("failed to remove conflicted file %s: %w", file, err)
+				}
+				continue
+			}
+
 			checkoutCmd := exec.Command("git", "checkout", checkoutFlag, "--", file)
 			checkoutCmd.Dir = dir
 			if err := runGit(checkoutCmd); err != nil {
@@ -436,7 +476,33 @@ func resolveRebase(dir string, strategy string) error {
 		continueErr = runGit(continueCmd)
 	}
 
+	if continueErr != nil {
+		return fmt.Errorf("failed to continue rebase: %w", continueErr)
+	}
 	return nil
+}
+
+// hasConflictStage reports whether the given unmerged file has an entry at the
+// requested index stage ("2" for ours/remote during rebase, "3" for theirs/local).
+func hasConflictStage(dir, file, stage string) (bool, error) {
+	cmd := exec.Command("git", "--literal-pathspecs", "ls-files", "-u", "-z", "--", file)
+	cmd.Dir = dir
+	out, err := gitOutput(cmd)
+	if err != nil {
+		return false, err
+	}
+	// Each NUL-terminated entry has the format: "<mode> <object> <stage>\t<path>".
+	for entry := range strings.SplitSeq(string(out), "\x00") {
+		meta, _, ok := strings.Cut(entry, "\t")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) >= 3 && fields[2] == stage {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // getChanges retrieves and parses a list of repository file changes by executing
@@ -475,56 +541,58 @@ func getChanges(dir string, args ...string) ([]Change, error) {
 
 // pull fetches the upstream branch and brings its new commits into the local
 // branch, rebasing local commits onto them to avoid merge commits. Conflicts are
-// resolved with the given strategy.
+// resolved with the given strategy. It returns true if the upstream branch
+// exists after fetching, or false if the remote branch hasn't been created yet.
 //
 // Only files that differ between the old and the new HEAD are written. A plain
 // `git pull --rebase` first checks out the upstream commit and then replays the
 // local commits, rewriting every locally changed file twice, even files the
 // remote didn't touch. So when local commits have to be rebased, the rebase runs
 // in a temporary worktree, and the branch is then moved to the result.
-func pull(dir, strategy string) error {
+func pull(dir, strategy string) (bool, error) {
 	utils.PrintMessage("Pulling changes...")
 	fetchCmd := exec.Command("git", "fetch")
 	fetchCmd.Dir = dir
 	fetchCmd.Stdout = os.Stdout
 	fetchCmd.Stderr = os.Stderr
 	if err := fetchCmd.Run(); err != nil {
-		return fmt.Errorf("failed to fetch changes: %w", err)
+		return false, fmt.Errorf("failed to fetch changes: %w", err)
 	}
 
-	cmd := exec.Command("git", "rev-parse", "--verify", "@{upstream}")
+	cmd := exec.Command("git", "rev-parse", "--verify", "-q", "@{upstream}")
 	cmd.Dir = dir
 	out, err := gitOutput(cmd)
 	if err != nil {
-		return fmt.Errorf("failed to read the upstream branch: %w", err)
+		utils.PrintValue("Skipping pull", "the upstream branch doesn't exist yet")
+		return false, nil
 	}
 	upstream := strings.TrimSpace(string(out))
 
 	if !hasHEAD(dir) {
 		// Nothing committed yet, take the upstream branch as it is.
-		return fastForward(dir, upstream)
+		return true, fastForward(dir, upstream)
 	}
 
 	cmd = exec.Command("git", "rev-list", "--left-right", "--count", "HEAD..."+upstream)
 	cmd.Dir = dir
 	out, err = gitOutput(cmd)
 	if err != nil {
-		return fmt.Errorf("failed to compare with the upstream branch: %w", err)
+		return true, fmt.Errorf("failed to compare with the upstream branch: %w", err)
 	}
 	counts := strings.Fields(string(out))
 	if len(counts) != 2 {
-		return fmt.Errorf("unexpected output from git rev-list: %q", out)
+		return true, fmt.Errorf("unexpected output from git rev-list: %q", out)
 	}
 	ahead, behind := counts[0], counts[1]
 
 	switch {
 	case behind == "0":
 		utils.PrintMessage("No remote changes to pull.")
-		return nil
+		return true, nil
 	case ahead == "0":
-		return fastForward(dir, upstream)
+		return true, fastForward(dir, upstream)
 	default:
-		return rebaseOnto(dir, upstream, strategy)
+		return true, rebaseOnto(dir, upstream, strategy)
 	}
 }
 
@@ -568,7 +636,7 @@ func rebaseOnto(dir, upstream, strategy string) error {
 		removeCmd := exec.Command("git", "worktree", "remove", "--force", worktree)
 		removeCmd.Dir = dir
 		if err := runGit(removeCmd); err != nil {
-			utils.PrintValue("Failed to remove the temporary worktree", err.Error())
+			utils.PrintError("Failed to remove the temporary worktree", err.Error())
 		}
 	}()
 
@@ -626,16 +694,16 @@ func push(dir string) error {
 
 // hasInHEAD verifies if a specific file or directory (key) exists in the latest local commit (HEAD).
 func hasInHEAD(dir, key string) bool {
-	cmd := exec.Command("git", "ls-tree", "HEAD", "--", key)
+	cmd := exec.Command("git", "--literal-pathspecs", "ls-tree", "HEAD", "--", key)
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
 		// Surface a diagnostic but still return false to match the boolean-only API.
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			stderr := string(exitErr.Stderr)
-			fmt.Fprintf(os.Stderr, "git ls-tree HEAD -- %s failed: %s\n", key, strings.TrimSpace(stderr))
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			utils.PrintError("git ls-tree HEAD -- "+key+" failed", strings.TrimSpace(string(exitErr.Stderr)))
 		} else {
-			fmt.Fprintf(os.Stderr, "git ls-tree HEAD -- %s error: %v\n", key, err)
+			utils.PrintErrorCause("git ls-tree HEAD -- "+key+" failed", key, err)
 		}
 		return false
 	}
@@ -644,15 +712,15 @@ func hasInHEAD(dir, key string) bool {
 
 // hasInIndex verifies if a specific file or directory (key) is currently tracked in the git index (staging area).
 func hasInIndex(dir, key string) bool {
-	cmd := exec.Command("git", "ls-files", "--", key)
+	cmd := exec.Command("git", "--literal-pathspecs", "ls-files", "--", key)
 	cmd.Dir = dir
 	out, err := cmd.Output()
 	if err != nil {
-		if exitErr, ok := err.(*exec.ExitError); ok {
-			stderr := string(exitErr.Stderr)
-			fmt.Fprintf(os.Stderr, "git ls-files -- %s failed: %s\n", key, strings.TrimSpace(stderr))
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			utils.PrintError("git ls-files -- "+key+" failed", strings.TrimSpace(string(exitErr.Stderr)))
 		} else {
-			fmt.Fprintf(os.Stderr, "git ls-files -- %s error: %v\n", key, err)
+			utils.PrintErrorCause("git ls-files -- "+key+" failed", key, err)
 		}
 		return false
 	}

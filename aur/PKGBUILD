@@ -18,11 +18,11 @@ sha256sums=('2b0fde76c8bc9c0f4b9536278fdb50674633bac899e6e8cc2d6f71be79efe402')
 build() {
 	cd "${srcdir}/${pkgname}-${pkgver}"
 
-	go build -v -ldflags="-X main.version=${pkgver}"
+	CGO_ENABLED=0 go build -v -trimpath -ldflags="-X main.version=v${pkgver}"
 }
 
 package() {
 	cd "${srcdir}/${pkgname}-${pkgver}"
 
-	install -Dm755 ${pkgname} ${pkgdir}/usr/bin/${pkgname}
+	install -Dm755 "${pkgname}" "${pkgdir}/usr/bin/${pkgname}"
 }
