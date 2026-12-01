@@ -3,6 +3,7 @@ package utils
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -19,6 +20,9 @@ func TestContainsConflictMarkers(t *testing.T) {
 		{"markdown heading", "Title\n=======\n\ntext\n", false},
 		{"markers inside lines", "a <<<<<<< b\nx =======\nc >>>>>>> d\n", false},
 		{"longer runs", "<<<<<<<<\n========\n>>>>>>>>\n", false},
+		{"out of order markers", ">>>>>>> 1234abc\n=======\n<<<<<<< HEAD\n", false},
+		{"no trailing newline", "<<<<<<< HEAD\na\n=======\nb\n>>>>>>> 1234abc", true},
+		{"long line before conflict", strings.Repeat("x", 100*1024) + "\n<<<<<<< HEAD\na\n=======\nb\n>>>>>>> 1234abc\n", true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

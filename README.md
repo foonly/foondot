@@ -30,7 +30,7 @@ dots = [
 
 ### Configuration Options:
 
-- `dotfiles`: (String, required) The path to your dotfiles directory, relative to your `$HOME` directory. This directory should contain the source files and directories that you want to symlink.
+- `dotfiles`: (String, required) The path to your dotfiles directory, either relative to your `$HOME` directory or an absolute path. This directory should contain the source files and directories that you want to symlink.
 - `color`: (Boolean, optional) Enable color output in the console. Defaults to `false`.
 - `sync_strategy`: (String, optional) How `sync` resolves conflicts when pulling. One of `manual`, `local` or `remote`. Defaults to `manual`.
 - `dots`: (Array of Tables, required) An array of dot entries, where each entry defines a symlink.

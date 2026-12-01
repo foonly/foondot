@@ -12,14 +12,45 @@ import (
 
 func TestValidateConfigSyncStrategy(t *testing.T) {
 	for _, strategy := range []string{"manual", "local", "remote"} {
-		if err := validateConfig(Config{SyncStrategy: strategy}); err != nil {
+		if err := validateConfig(Config{Dotfiles: "dotfiles", SyncStrategy: strategy}); err != nil {
 			t.Errorf("%s: unexpected error %v", strategy, err)
 		}
 	}
 	for _, strategy := range []string{"remot", "Local", "theirs"} {
-		if err := validateConfig(Config{SyncStrategy: strategy}); err == nil {
+		if err := validateConfig(Config{Dotfiles: "dotfiles", SyncStrategy: strategy}); err == nil {
 			t.Errorf("%s: expected an error", strategy)
 		}
+	}
+}
+
+func TestValidateConfigPaths(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+	}{
+		{"empty dotfiles", Config{SyncStrategy: "manual"}},
+		{"dot dotfiles", Config{Dotfiles: ".", SyncStrategy: "manual"}},
+		{"root dotfiles", Config{Dotfiles: "/", SyncStrategy: "manual"}},
+		{"empty source", Config{Dotfiles: "dotfiles", SyncStrategy: "manual", Dots: []Item{{Target: ".bashrc"}}}},
+		{"dot source", Config{Dotfiles: "dotfiles", SyncStrategy: "manual", Dots: []Item{{Source: ".", Target: ".bashrc"}}}},
+		{"root source", Config{Dotfiles: "dotfiles", SyncStrategy: "manual", Dots: []Item{{Source: "/", Target: ".bashrc"}}}},
+		{"empty target", Config{Dotfiles: "dotfiles", SyncStrategy: "manual", Dots: []Item{{Source: "bashrc"}}}},
+		{"dot target", Config{Dotfiles: "dotfiles", SyncStrategy: "manual", Dots: []Item{{Source: "bashrc", Target: "."}}}},
+		{"root target", Config{Dotfiles: "dotfiles", SyncStrategy: "manual", Dots: []Item{{Source: "bashrc", Target: "/"}}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := validateConfig(tt.cfg); err == nil {
+				t.Errorf("expected an error for %+v", tt.cfg)
+			}
+		})
+	}
+}
+
+func TestDotfilesDirAbsolute(t *testing.T) {
+	cfg := Config{Dotfiles: "/srv/dotfiles/"}
+	if got := cfg.DotfilesDir("/home/u"); got != "/srv/dotfiles" {
+		t.Errorf("DotfilesDir = %s, want /srv/dotfiles", got)
 	}
 }
 
@@ -129,7 +160,10 @@ func TestReadConfigErrors(t *testing.T) {
 		{"unknown key in dot", "dots = [{ source = \"a\", taget = \"b\" }]\n", "unknown keys"},
 		{"invalid syntax", "dotfiles = \n", "error reading"},
 		{"wrong type", "color = \"yes\"\n", "error reading"},
-		{"invalid strategy", "sync_strategy = \"remot\"\n", "sync_strategy"},
+		{"invalid strategy", "dotfiles = \"dotfiles\"\nsync_strategy = \"remot\"\n", "sync_strategy"},
+		{"missing dotfiles", "dots = []\n", "dotfiles"},
+		{"empty source", "dotfiles = \"dotfiles\"\ndots = [{ target = \".bashrc\" }]\n", "source"},
+		{"empty target", "dotfiles = \"dotfiles\"\ndots = [{ source = \"bashrc\" }]\n", "target"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

@@ -1,7 +1,9 @@
 package utils
 
 import (
+	"bufio"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -66,11 +68,12 @@ func WriteFileAtomic(filename string, data []byte, perm os.FileMode) error {
 	return os.Rename(tmp.Name(), filename)
 }
 
-// ContainsConflictMarkers checks if a file contains git conflict markers.
-// Only lines starting with a complete set of markers count, so text like a
-// Markdown "=======" heading isn't reported. Anything other than a regular
-// file (symlinks, directories such as submodules) is not checked. An error is
-// returned if the file can't be read.
+// ContainsConflictMarkers checks if a file contains git conflict markers in
+// order ("<<<<<<<", then "=======", then ">>>>>>>"). Only lines starting with
+// a complete ordered set of markers count, so text like a Markdown "======="
+// heading or unrelated occurrences aren't reported. Anything other than a
+// regular file (symlinks, directories such as submodules) is not checked. An
+// error is returned if the file can't be read.
 func ContainsConflictMarkers(filePath string) (bool, error) {
 	stat, err := os.Lstat(filePath)
 	if err != nil {
@@ -79,23 +82,35 @@ func ContainsConflictMarkers(filePath string) (bool, error) {
 	if !stat.Mode().IsRegular() {
 		return false, nil
 	}
-	data, err := os.ReadFile(filePath)
+	f, err := os.Open(filePath)
 	if err != nil {
 		return false, err
 	}
-	var start, middle, end bool
-	for line := range strings.Lines(string(data)) {
-		line = strings.TrimRight(line, "\r\n")
-		switch {
-		case isMarker(line, "<<<<<<<"):
-			start = true
-		case line == "=======":
-			middle = true
-		case isMarker(line, ">>>>>>>"):
-			end = true
+	defer f.Close()
+
+	reader := bufio.NewReader(f)
+	// state: 0 = waiting for <<<<<<<, 1 = waiting for =======, 2 = waiting for >>>>>>>
+	state := 0
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil && !errors.Is(err, io.EOF) {
+			return false, err
+		}
+		if line != "" {
+			line = strings.TrimRight(line, "\r\n")
+			switch {
+			case isMarker(line, "<<<<<<<"):
+				state = 1
+			case state == 1 && line == "=======":
+				state = 2
+			case state == 2 && isMarker(line, ">>>>>>>"):
+				return true, nil
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return false, nil
 		}
 	}
-	return start && middle && end, nil
 }
 
 // isMarker checks if a line is a git conflict marker, i.e. the marker alone or

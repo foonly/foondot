@@ -240,6 +240,11 @@ func TestCheckConflictMarkers(t *testing.T) {
 	if err := checkConflictMarkers(dir, []Change{{Status: "D", Path: "missing"}}); err != nil {
 		t.Errorf("deleted files should not be checked: %v", err)
 	}
+	for _, status := range []string{"T", "C"} {
+		if err := checkConflictMarkers(dir, []Change{{Status: status, Path: name}}); err == nil {
+			t.Errorf("status %q: expected conflict markers to be detected", status)
+		}
+	}
 }
 
 func TestCommitErrorIncludesGitMessage(t *testing.T) {
@@ -744,6 +749,134 @@ func TestGenerateCommitMessageBeforeFirstCommit(t *testing.T) {
 	}
 	if out != "" {
 		t.Errorf("unexpected output before the first commit:\n%s", out)
+	}
+}
+
+func TestSyncConflictModifyDelete(t *testing.T) {
+	t.Run("remote deletes, local modifies, strategy remote", func(t *testing.T) {
+		local, remote := syncedClone(t)
+		other := filepath.Join(t.TempDir(), "other")
+		run(t, filepath.Dir(other), "clone", "-q", remote, other)
+		run(t, other, "rm", "-q", "sway/config")
+		run(t, other, "commit", "-q", "-m", "delete config")
+		run(t, other, "push", "-q")
+
+		writeTestFile(t, filepath.Join(local, "sway", "config"), "local edit\n")
+
+		if err := Sync(local, Options{Strategy: "remote"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(local, "sway", "config")); !os.IsNotExist(err) {
+			t.Errorf("expected sway/config to be deleted, stat err = %v", err)
+		}
+	})
+
+	t.Run("local deletes, remote modifies, strategy local", func(t *testing.T) {
+		local, remote := syncedClone(t)
+		pushFromOtherClone(t, remote, "sway/config", "remote edit\n")
+		if err := os.Remove(filepath.Join(local, "sway", "config")); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := Sync(local, Options{Strategy: "local"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(local, "sway", "config")); !os.IsNotExist(err) {
+			t.Errorf("expected sway/config to be deleted, stat err = %v", err)
+		}
+		if out := run(t, remote, "ls-tree", "-r", "--name-only", "main"); strings.Contains(out, "sway/config") {
+			t.Errorf("expected sway/config to be deleted on remote, tree:\n%s", out)
+		}
+	})
+
+	t.Run("remote deletes, local modifies, strategy local", func(t *testing.T) {
+		local, remote := syncedClone(t)
+		other := filepath.Join(t.TempDir(), "other")
+		run(t, filepath.Dir(other), "clone", "-q", remote, other)
+		run(t, other, "rm", "-q", "sway/config")
+		run(t, other, "commit", "-q", "-m", "delete config")
+		run(t, other, "push", "-q")
+
+		writeTestFile(t, filepath.Join(local, "sway", "config"), "local edit\n")
+
+		if err := Sync(local, Options{Strategy: "local"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, filepath.Join(local, "sway", "config")); got != "local edit\n" {
+			t.Errorf("file = %q, want local edit", got)
+		}
+		if got := run(t, remote, "show", "main:sway/config"); got != "local edit\n" {
+			t.Errorf("remote file = %q, want local edit", got)
+		}
+	})
+}
+
+func TestSyncUnfetchedUpstream(t *testing.T) {
+	isolateGit(t)
+	root := t.TempDir()
+	remote := filepath.Join(root, "remote.git")
+	local := filepath.Join(root, "dotfiles")
+	other := filepath.Join(root, "other")
+	run(t, root, "init", "-q", "--bare", "-b", "main", remote)
+	// Clone while remote is still empty, so @{upstream} doesn't exist locally yet.
+	run(t, root, "clone", "-q", remote, local)
+	// Another machine pushes initial commits to the remote.
+	run(t, root, "clone", "-q", remote, other)
+	commitFile(t, other, "bashrc", "from other\n")
+	run(t, other, "push", "-q", "-u", "origin", "main")
+
+	if err := Sync(local, Options{Strategy: "manual"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := readFile(t, filepath.Join(local, "bashrc")); got != "from other\n" {
+		t.Errorf("bashrc = %q, want commits fetched from remote", got)
+	}
+}
+
+func TestSyncDetachedHeadWithoutRemote(t *testing.T) {
+	isolateGit(t)
+	dir := t.TempDir()
+	run(t, dir, "init", "-q", "-b", "main")
+	commitFile(t, dir, "a", "1\n")
+	run(t, dir, "checkout", "-q", "--detach")
+	writeTestFile(t, filepath.Join(dir, "a"), "2\n")
+
+	err := Sync(dir, Options{Strategy: "manual"})
+	if err == nil || !strings.Contains(err.Error(), "not on a branch") {
+		t.Errorf("got %v, want an error about HEAD not being on a branch", err)
+	}
+}
+
+func TestSyncDryRunUnpushedCommits(t *testing.T) {
+	local, _ := syncedClone(t)
+	commitFile(t, local, "bashrc", "1\n")
+
+	out := captureOutput(t, func() {
+		if err := Sync(local, Options{Strategy: "manual", DryRun: true}); err != nil {
+			t.Error(err)
+		}
+	})
+	if !strings.Contains(out, "would push existing local commits") {
+		t.Errorf("dry run output doesn't report unpushed commits:\n%s", out)
+	}
+}
+
+func TestSyncDryRunOnlyStagedThenDeleted(t *testing.T) {
+	local, _ := syncedClone(t)
+	file := filepath.Join(local, "gone")
+	writeTestFile(t, file, "temp\n")
+	run(t, local, "add", "gone")
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+
+	out := captureOutput(t, func() {
+		if err := Sync(local, Options{Strategy: "manual", DryRun: true}); err != nil {
+			t.Error(err)
+		}
+	})
+	if !strings.Contains(out, "No local changes to sync.") {
+		t.Errorf("expected no local changes message, got:\n%s", out)
 	}
 }
 

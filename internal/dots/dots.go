@@ -95,7 +95,7 @@ func Link(cfg config.Config, opts Options) error {
 	} else if numberLinked == len(dotFiles) {
 		utils.PrintMessage(fmt.Sprintf("All %d dotfiles linked.", len(dotFiles)))
 	} else {
-		utils.PrintMessage(fmt.Sprintf("%d of %d dotfiles linked.", numberLinked, len(dotFiles)))
+		utils.PrintMessage(fmt.Sprintf("%d new of %d dotfiles linked.", numberLinked, len(dotFiles)))
 	}
 
 	if len(failures) > 0 {
@@ -125,6 +125,9 @@ func (l *linker) filterDots(dots []config.Item) ([]config.Item, bool) {
 				continue
 			}
 			for _, file := range files {
+				if file.Name() == ".git" {
+					continue
+				}
 				item := dot
 				item.Source = filepath.Join(before, file.Name())
 				item.Target = filepath.Join(dot.Target, file.Name())
@@ -176,9 +179,16 @@ func (l *linker) cleanTargets(dots []config.Item) bool {
 	}
 
 	l.tracked = slices.DeleteFunc(l.tracked, func(target string) bool {
-		if utils.GetType(target) != utils.IsSymlink {
+		switch utils.GetType(target) {
+		case utils.IsFailed:
+			utils.PrintWarning(fmt.Sprintf("Couldn't access tracked link %s, leaving it tracked", target))
+			ok = false
+			return false
+		case utils.IsSymlink:
+		default:
 			return true
-		} else if !pointsInto(target, l.dotfilesDir) {
+		}
+		if !pointsInto(target, l.dotfilesDir) {
 			return true
 		} else if !slices.Contains(targets, target) {
 			utils.PrintValue("Removing link", target)
@@ -194,30 +204,45 @@ func (l *linker) cleanTargets(dots []config.Item) bool {
 	return ok
 }
 
-// prepareTargetSource prepares the target location for a symlink. It creates
-// parent directories, removes an existing symlink when forcing, and moves an
-// existing file or directory out of the way.
+// prepareTargetSource prepares the target location for a symlink. It validates
+// the source first so an invalid or missing source never removes or moves an
+// existing target, creates parent directories, removes an existing symlink when
+// forcing (unless it already points to source), and moves an existing file or
+// directory out of the way.
 //
 // An existing target is moved to the source location if the source doesn't
 // exist yet. If both exist and force is enabled, the target is moved to the
 // backup folder instead, which is outside of the dotfiles repository so the
 // backup is never synced.
 func (l *linker) prepareTargetSource(target string, source string) error {
+	sourceType := utils.GetType(source)
+	switch sourceType {
+	case utils.IsSymlink:
+		return fmt.Errorf("source %s is a symlink", source)
+	case utils.IsFailed:
+		return fmt.Errorf("couldn't access source %s", source)
+	}
+
+	targetType := utils.GetType(target)
+	if sourceType == utils.NotExists && (targetType == utils.NotExists || targetType == utils.IsSymlink) {
+		return fmt.Errorf("source %s does not exist", source)
+	}
+
 	if err := makeDir(filepath.Dir(target)); err != nil {
 		return err
 	}
 
-	switch utils.GetType(target) {
+	switch targetType {
 	case utils.IsFailed:
 		return fmt.Errorf("couldn't access %s", target)
 	case utils.IsSymlink:
-		if l.force {
+		if l.force && !linksTo(target, source) {
 			if err := os.Remove(target); err != nil {
 				return fmt.Errorf("couldn't remove link: %w", err)
 			}
 		}
 	case utils.IsDirectory, utils.IsFile:
-		if utils.GetType(source) == utils.NotExists {
+		if sourceType == utils.NotExists {
 			if err := makeDir(filepath.Dir(source)); err != nil {
 				return err
 			}
@@ -226,7 +251,10 @@ func (l *linker) prepareTargetSource(target string, source string) error {
 			}
 			utils.PrintChange("Moving before linking", target, source)
 		} else if l.force {
-			backup := l.backupPath(target)
+			backup, err := l.backupPath(target)
+			if err != nil {
+				return err
+			}
 			if err := makeDir(filepath.Dir(backup)); err != nil {
 				return err
 			}
@@ -244,13 +272,18 @@ func (l *linker) prepareTargetSource(target string, source string) error {
 // backupPath returns an unused backup location for a target. Backups mirror
 // the target's absolute path inside the backup folder, with a number appended
 // if a backup of the same target already exists.
-func (l *linker) backupPath(target string) string {
+func (l *linker) backupPath(target string) (string, error) {
 	base := filepath.Join(l.backupDir, target)
 	backup := base
-	for count := 1; utils.GetType(backup) != utils.NotExists; count++ {
+	for count := 1; ; count++ {
+		switch utils.GetType(backup) {
+		case utils.NotExists:
+			return backup, nil
+		case utils.IsFailed:
+			return "", fmt.Errorf("couldn't access backup path %s", backup)
+		}
 		backup = base + "." + strconv.Itoa(count)
 	}
-	return backup
 }
 
 // doLink creates a symbolic link from source to target. The source must exist

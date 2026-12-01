@@ -5,9 +5,35 @@ on:
     branches:
       - main
       - beta
+  pull_request:
+    branches:
+      - main
+      - beta
 
 jobs:
-  build:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # Actions are pinned to commits, since tags can be moved.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: go.mod
+
+      - name: Run Tests
+        run: make test
+
+      - name: Verify Build
+        # This ensures the code compiles before we commit any version bumps
+        run: make build
+
+  release:
+    needs: test
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     permissions:
       contents: write # Required to create tags and releases
@@ -22,13 +48,6 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Run Tests
-        run: make test
-
-      - name: Verify Build
-        # This ensures the code compiles before we commit any version bumps
-        run: make build
-
       - name: Run foonver
         id: foonver
         uses: foonly/foonver@c0b540fdae9bdbd1c535ee76b05fecec4f0e3551 # v1.1.0
@@ -42,8 +61,10 @@ jobs:
       - name: Build Release Binary
         # Re-build now that the new tag exists, so the version is embedded correctly
         if: steps.foonver.outputs.is_bumped == 'true'
+        env:
+          RELEASE_VERSION: ${{ steps.foonver.outputs.version }}
         run: |
-          make build VERSION=v${{ steps.foonver.outputs.version }}
+          make build VERSION="v${RELEASE_VERSION}"
           sha256sum foondot > SHA256SUMS
 
       - name: Create GitHub Release
@@ -61,7 +82,9 @@ jobs:
 
       - name: Update AUR PKGBUILD
         if: steps.foonver.outputs.is_bumped == 'true' && steps.foonver.outputs.is_prerelease != 'true'
-        run: ./aur/update-aur.sh ${{ steps.foonver.outputs.version }}
+        env:
+          RELEASE_VERSION: ${{ steps.foonver.outputs.version }}
+        run: ./aur/update-aur.sh "${RELEASE_VERSION}"
 
       - name: Publish to AUR
         if: steps.foonver.outputs.is_bumped == 'true' && steps.foonver.outputs.is_prerelease != 'true'

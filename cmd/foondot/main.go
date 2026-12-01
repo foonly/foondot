@@ -76,14 +76,24 @@ func run(args []string, env environment) int {
 		if code, ok := parseFlags(flags, flags.Args()[1:]); !ok {
 			return code
 		}
+		if *showColor {
+			utils.Color = true
+		}
 		if flags.NArg() > 0 {
 			utils.PrintError("Unexpected argument", flags.Arg(0))
 			flags.Usage()
 			return 2
 		}
+	} else if *showColor {
+		utils.Color = true
 	}
 
 	if *showVersion {
+		if command != "" {
+			utils.PrintError("Unexpected argument", command)
+			flags.Usage()
+			return 2
+		}
 		printVersion(os.Stdout, env)
 		return 0
 	}
@@ -108,12 +118,15 @@ func run(args []string, env environment) int {
 		return 2
 	}
 
-	if *showColor {
-		utils.Color = true
+	// Force only applies to link, so don't silently ignore -f on sync.
+	if *force && command != "link" {
+		utils.PrintError("The -f flag only applies to", "link")
+		return 2
 	}
 
 	// Check if using default config file and if it exists.
-	if *configFile == defaultConfigFile && utils.GetType(*configFile) == utils.NotExists {
+	// Never write a default config file during a dry run.
+	if !*dryRun && *configFile == defaultConfigFile && utils.GetType(*configFile) == utils.NotExists {
 		if err := config.CreateDefaultConfig(defaultConfigFile); err != nil {
 			utils.PrintErrorCause("Error writing default config", defaultConfigFile, err)
 			return 1
