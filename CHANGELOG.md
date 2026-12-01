@@ -1,6 +1,12 @@
 # Changelog
 
-### 1.0.2 (2026-11-14)
+### 1.0.3 (2026-12-01)
+
+#### Bug Fixes
+
+- resolve v1.0.2 code audit findings (bfdacc2)
+
+### v1.0.2 (2026-11-14)
 
 #### Bug Fixes
 
