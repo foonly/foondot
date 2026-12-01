@@ -68,6 +68,34 @@ func WriteFileAtomic(filename string, data []byte, perm os.FileMode) error {
 	return os.Rename(tmp.Name(), filename)
 }
 
+// WriteSymlinkAtomic creates or replaces a symbolic link atomically by creating
+// a temporary symlink in the same directory and renaming it over the target, so
+// the link is never missing while being updated.
+func WriteSymlinkAtomic(filename, target string) error {
+	// Reserve a unique temporary name in the target directory, then replace it
+	// with the symlink before renaming into place.
+	tmp, err := os.CreateTemp(filepath.Dir(filename), "."+filepath.Base(filename)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Remove(tmpPath); err != nil {
+		return err
+	}
+	if err := os.Symlink(target, tmpPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, filename); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
 // ContainsConflictMarkers checks if a file contains git conflict markers in
 // order ("<<<<<<<", then "=======", then ">>>>>>>"). Only lines starting with
 // a complete ordered set of markers count, so text like a Markdown "======="

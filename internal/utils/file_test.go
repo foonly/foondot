@@ -122,3 +122,30 @@ func TestWriteFileAtomicFailureKeepsOldFile(t *testing.T) {
 		t.Errorf("directory has %d entries, want no leftover temporary files", len(entries))
 	}
 }
+
+func TestWriteSymlinkAtomic(t *testing.T) {
+	dir := t.TempDir()
+	link := filepath.Join(dir, "config")
+	if err := os.Symlink("old-target", link); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := WriteSymlinkAtomic(link, "new-target"); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := os.Readlink(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "new-target" {
+		t.Errorf("link target = %q, want %q", got, "new-target")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 {
+		t.Errorf("directory has %d entries, want no leftover temporary files", len(entries))
+	}
+}

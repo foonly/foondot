@@ -3,11 +3,13 @@ package git
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 
 	"foonly.dev/foondot/internal/utils"
 )
@@ -590,13 +592,16 @@ func pull(dir, strategy string) (bool, error) {
 		utils.PrintMessage("No remote changes to pull.")
 		return true, nil
 	case ahead == "0":
-		return true, fastForward(dir, upstream)
+		if err := updateBranch(dir, upstream); err != nil {
+			return true, fmt.Errorf("failed to pull changes: %w", err)
+		}
+		return true, nil
 	default:
 		return true, rebaseOnto(dir, upstream, strategy)
 	}
 }
 
-// fastForward moves the current branch forward to the given commit.
+// fastForward moves an unborn branch forward to the given commit.
 func fastForward(dir, commit string) error {
 	cmd := exec.Command("git", "merge", "--ff-only", "-q", commit)
 	cmd.Dir = dir
@@ -659,14 +664,255 @@ func rebaseOnto(dir, upstream, strategy string) error {
 		return fmt.Errorf("failed to read the rebased commit: %w", err)
 	}
 
-	// The working tree is clean, everything was committed. --keep refuses to
-	// overwrite files changed since then instead of discarding the changes.
-	resetCmd := exec.Command("git", "reset", "-q", "--keep", strings.TrimSpace(string(out)))
-	resetCmd.Dir = dir
-	if err := runGit(resetCmd); err != nil {
+	if err := updateBranch(dir, strings.TrimSpace(string(out))); err != nil {
 		return fmt.Errorf("failed to update the dotfiles directory with the rebased commits: %w", err)
 	}
 	return nil
+}
+
+// treeChange represents a single entry from `git diff-tree -r --raw -z --no-renames`.
+type treeChange struct {
+	oldMode string
+	newMode string
+	oldOID  string
+	newOID  string
+	status  string
+	path    string
+}
+
+// updateBranch moves the current branch and index to target and updates the
+// working tree to match. Changed files and symlinks are replaced atomically via
+// temporary files and rename(2), rather than git's unlink-then-create checkout,
+// so programs watching their config files (e.g. Hyprland) never see a file
+// briefly missing (ENOENT) or half-written.
+func updateBranch(dir, target string) error {
+	changes, err := diffTree(dir, "HEAD", target)
+	if err != nil {
+		return err
+	}
+	if len(changes) == 0 {
+		return resetKeep(dir, target)
+	}
+	for _, c := range changes {
+		if c.oldMode == "160000" || c.newMode == "160000" {
+			// Submodules have their own repositories; let git handle them.
+			return resetKeep(dir, target)
+		}
+	}
+
+	// Like `git reset --keep`, refuse to overwrite any file modified since we committed.
+	dirty, err := dirtyTrackedPaths(dir)
+	if err != nil {
+		return err
+	}
+	deleted := make(map[string]bool)
+	for _, c := range changes {
+		if dirty[c.path] {
+			return fmt.Errorf("local changes to %s would be overwritten", c.path)
+		}
+		if c.status == "D" {
+			deleted[c.path] = true
+		}
+	}
+
+	// Refuse to overwrite untracked or ignored files at paths being added.
+	for _, c := range changes {
+		if c.status != "A" {
+			continue
+		}
+		fullPath := filepath.Join(dir, filepath.FromSlash(c.path))
+		info, err := os.Lstat(fullPath)
+		if err == nil {
+			if info.IsDir() && hasDescendantIn(c.path, deleted) {
+				// Directory is being replaced by a file after its tracked contents are deleted.
+				continue
+			}
+			return fmt.Errorf("untracked file %s would be overwritten", c.path)
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			if errors.Is(err, syscall.ENOTDIR) && hasAncestorIn(c.path, deleted) {
+				// A file at an ancestor path is being deleted so a directory can take its place.
+				continue
+			}
+			return fmt.Errorf("failed to inspect %s: %w", c.path, err)
+		}
+	}
+
+	// Remove deleted files first so file/directory replacements have a clear path.
+	for _, c := range changes {
+		if c.status != "D" {
+			continue
+		}
+		fullPath := filepath.Join(dir, filepath.FromSlash(c.path))
+		if err := os.Remove(fullPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("failed to remove %s: %w", c.path, err)
+		}
+		removeEmptyParentDirs(filepath.Dir(fullPath), dir)
+	}
+
+	// Atomically write added, modified, and type-changed entries.
+	for _, c := range changes {
+		if c.status == "D" {
+			continue
+		}
+		fullPath := filepath.Join(dir, filepath.FromSlash(c.path))
+		if err := os.MkdirAll(filepath.Dir(fullPath), 0755); err != nil {
+			return fmt.Errorf("failed to create directory for %s: %w", c.path, err)
+		}
+		switch c.newMode {
+		case "100644", "100755":
+			perm := os.FileMode(0644)
+			if c.newMode == "100755" {
+				perm = 0755
+			}
+			if c.status == "M" && c.oldOID == c.newOID {
+				if err := os.Chmod(fullPath, perm); err != nil {
+					return fmt.Errorf("failed to update mode of %s: %w", c.path, err)
+				}
+				continue
+			}
+			data, err := catFileFiltered(dir, c.path, c.newOID)
+			if err != nil {
+				return fmt.Errorf("failed to read %s from git: %w", c.path, err)
+			}
+			if err := utils.WriteFileAtomic(fullPath, data, perm); err != nil {
+				return fmt.Errorf("failed to write %s: %w", c.path, err)
+			}
+		case "120000":
+			data, err := catFileBlob(dir, c.newOID)
+			if err != nil {
+				return fmt.Errorf("failed to read symlink %s from git: %w", c.path, err)
+			}
+			if err := utils.WriteSymlinkAtomic(fullPath, string(data)); err != nil {
+				return fmt.Errorf("failed to write symlink %s: %w", c.path, err)
+			}
+		default:
+			return fmt.Errorf("unsupported git file mode %s for %s", c.newMode, c.path)
+		}
+	}
+
+	// Move the branch ref and update the index without rewriting the working tree.
+	resetCmd := exec.Command("git", "reset", "-q", "--mixed", target)
+	resetCmd.Dir = dir
+	if err := runGit(resetCmd); err != nil {
+		return err
+	}
+
+	// Best-effort refresh of the index stat cache so subsequent git status calls are fast.
+	refreshCmd := exec.Command("git", "update-index", "-q", "--refresh")
+	refreshCmd.Dir = dir
+	_ = refreshCmd.Run()
+	return nil
+}
+
+// resetKeep moves the current branch to target using `git reset --keep`.
+func resetKeep(dir, target string) error {
+	resetCmd := exec.Command("git", "reset", "-q", "--keep", target)
+	resetCmd.Dir = dir
+	return runGit(resetCmd)
+}
+
+// diffTree returns the raw tree differences between two commits without rename detection.
+func diffTree(dir, from, to string) ([]treeChange, error) {
+	cmd := exec.Command("git", "diff-tree", "-r", "--raw", "-z", "--no-renames", from, to)
+	cmd.Dir = dir
+	out, err := gitOutput(cmd)
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	parts := strings.Split(string(out), "\x00")
+	var changes []treeChange
+	for i := 0; i+1 < len(parts); i += 2 {
+		meta := strings.TrimPrefix(parts[i], ":")
+		fields := strings.Fields(meta)
+		if len(fields) != 5 {
+			return nil, fmt.Errorf("unexpected git diff-tree entry: %q", parts[i])
+		}
+		changes = append(changes, treeChange{
+			oldMode: fields[0],
+			newMode: fields[1],
+			oldOID:  fields[2],
+			newOID:  fields[3],
+			status:  fields[4],
+			path:    parts[i+1],
+		})
+	}
+	return changes, nil
+}
+
+// dirtyTrackedPaths returns the set of tracked paths with staged or unstaged
+// modifications relative to HEAD.
+func dirtyTrackedPaths(dir string) (map[string]bool, error) {
+	cmd := exec.Command("git", "diff", "--name-only", "-z", "HEAD")
+	cmd.Dir = dir
+	out, err := gitOutput(cmd)
+	if err != nil {
+		return nil, err
+	}
+	dirty := make(map[string]bool)
+	for path := range strings.SplitSeq(string(out), "\x00") {
+		if path != "" {
+			dirty[path] = true
+		}
+	}
+	return dirty, nil
+}
+
+// catFileFiltered reads a blob with git's clean/smudge and EOL filters applied
+// for the given repo-relative path.
+func catFileFiltered(dir, path, oid string) ([]byte, error) {
+	cmd := exec.Command("git", "cat-file", "--filters", "--path="+path, oid)
+	cmd.Dir = dir
+	return gitOutput(cmd)
+}
+
+// catFileBlob reads raw blob contents without filters (used for symlinks).
+func catFileBlob(dir, oid string) ([]byte, error) {
+	cmd := exec.Command("git", "cat-file", "blob", oid)
+	cmd.Dir = dir
+	return gitOutput(cmd)
+}
+
+// removeEmptyParentDirs removes empty directories starting at dir and walking up
+// until stopAt (which is never removed).
+func removeEmptyParentDirs(dir, stopAt string) {
+	dir = filepath.Clean(dir)
+	stopAt = filepath.Clean(stopAt)
+	for dir != stopAt && dir != filepath.Dir(dir) {
+		if err := os.Remove(dir); err != nil {
+			break
+		}
+		dir = filepath.Dir(dir)
+	}
+}
+
+// hasAncestorIn reports whether any proper parent directory of path is in set.
+func hasAncestorIn(path string, set map[string]bool) bool {
+	for i := strings.IndexByte(path, '/'); i >= 0; {
+		if set[path[:i]] {
+			return true
+		}
+		next := strings.IndexByte(path[i+1:], '/')
+		if next < 0 {
+			break
+		}
+		i += 1 + next
+	}
+	return false
+}
+
+// hasDescendantIn reports whether any path in set is inside dirPath.
+func hasDescendantIn(dirPath string, set map[string]bool) bool {
+	prefix := dirPath + "/"
+	for p := range set {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // stageAll stages all modifications, additions, and deletions in the working directory using 'git add -A'.

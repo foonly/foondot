@@ -1,11 +1,13 @@
 package git
 
 import (
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -878,6 +880,232 @@ func TestSyncDryRunOnlyStagedThenDeleted(t *testing.T) {
 	if !strings.Contains(out, "No local changes to sync.") {
 		t.Errorf("expected no local changes message, got:\n%s", out)
 	}
+}
+
+func TestSyncPullReplacesFilesAtomically(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		localEdit  bool
+	}{
+		{name: "fast-forward", localEdit: false},
+		{name: "rebase", localEdit: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, remote := syncedClone(t)
+			file := filepath.Join(local, "hypr", "hyprland.lua")
+			if err := os.MkdirAll(filepath.Dir(file), 0755); err != nil {
+				t.Fatal(err)
+			}
+			oldContent := strings.Repeat("-- old config line\n", 200)
+			newContent := strings.Repeat("-- new config line\n", 200)
+			writeTestFile(t, file, oldContent)
+			if err := Sync(local, Options{Strategy: "manual"}); err != nil {
+				t.Fatal(err)
+			}
+
+			for i := range 5 {
+				next := fmt.Sprintf("%s-- rev %d\n", newContent, i)
+				pushFromOtherClone(t, remote, "hypr/hyprland.lua", next)
+				if tc.localEdit {
+					writeTestFile(t, filepath.Join(local, "other"), fmt.Sprintf("local %d\n", i))
+				}
+
+				stop := make(chan struct{})
+				errCh := make(chan error, 1)
+				var wg sync.WaitGroup
+				wg.Add(1)
+				go func(prev, want string) {
+					defer wg.Done()
+					for {
+						select {
+						case <-stop:
+							return
+						default:
+							data, err := os.ReadFile(file)
+							if err != nil {
+								select {
+								case errCh <- fmt.Errorf("read failed during sync: %w", err):
+								default:
+								}
+								return
+							}
+							got := string(data)
+							if got != prev && got != want {
+								select {
+								case errCh <- fmt.Errorf("saw partial content (len=%d)", len(got)):
+								default:
+								}
+								return
+							}
+						}
+					}
+				}(oldContent, next)
+
+				syncErr := Sync(local, Options{Strategy: "manual"})
+				close(stop)
+				wg.Wait()
+
+				if syncErr != nil {
+					t.Fatal(syncErr)
+				}
+				select {
+				case err := <-errCh:
+					t.Fatal(err)
+				default:
+				}
+				if got := readFile(t, file); got != next {
+					t.Fatalf("file content mismatch after sync")
+				}
+				if got := run(t, local, "status", "--porcelain"); got != "" {
+					t.Fatalf("working tree not clean after sync:\n%s", got)
+				}
+				oldContent = next
+			}
+		})
+	}
+}
+
+func TestUpdateBranchEdgeCases(t *testing.T) {
+	t.Run("mode only change preserves inode", func(t *testing.T) {
+		local, remote := syncedClone(t)
+		other := filepath.Join(t.TempDir(), "other")
+		run(t, filepath.Dir(other), "clone", "-q", remote, other)
+		run(t, other, "update-index", "--chmod=+x", "sway/config")
+		run(t, other, "commit", "-q", "-m", "make executable")
+		run(t, other, "push", "-q")
+
+		file := filepath.Join(local, "sway", "config")
+		before, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if err := Sync(local, Options{Strategy: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+
+		after, err := os.Stat(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !os.SameFile(before, after) {
+			t.Error("mode-only change replaced the file instead of chmod in place")
+		}
+		if after.Mode().Perm()&0111 == 0 {
+			t.Errorf("mode = %v, want executable bit set", after.Mode().Perm())
+		}
+		if got := run(t, local, "status", "--porcelain"); got != "" {
+			t.Errorf("working tree not clean:\n%s", got)
+		}
+	})
+
+	t.Run("symlinks and typechanges", func(t *testing.T) {
+		local, remote := syncedClone(t)
+		other := filepath.Join(t.TempDir(), "other")
+		run(t, filepath.Dir(other), "clone", "-q", remote, other)
+		if err := os.Symlink("sway/config", filepath.Join(other, "link")); err != nil {
+			t.Fatal(err)
+		}
+		run(t, other, "add", "link")
+		run(t, other, "commit", "-q", "-m", "add link")
+		run(t, other, "push", "-q")
+
+		if err := Sync(local, Options{Strategy: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := os.Readlink(filepath.Join(local, "link")); err != nil || got != "sway/config" {
+			t.Fatalf("link = %q, %v, want sway/config", got, err)
+		}
+
+		// Replace symlink with a regular file on remote.
+		if err := os.Remove(filepath.Join(other, "link")); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, other, "link", "now a file\n")
+		run(t, other, "push", "-q")
+
+		if err := Sync(local, Options{Strategy: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, filepath.Join(local, "link")); got != "now a file\n" {
+			t.Fatalf("link file = %q, want regular file content", got)
+		}
+		if got := run(t, local, "status", "--porcelain"); got != "" {
+			t.Errorf("working tree not clean:\n%s", got)
+		}
+	})
+
+	t.Run("file and directory swap", func(t *testing.T) {
+		local, remote := syncedClone(t)
+		other := filepath.Join(t.TempDir(), "other")
+		run(t, filepath.Dir(other), "clone", "-q", remote, other)
+		commitFile(t, other, "swap", "file\n")
+		run(t, other, "push", "-q")
+		if err := Sync(local, Options{Strategy: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Replace file "swap" with directory "swap/child".
+		run(t, other, "rm", "-q", "swap")
+		if err := os.MkdirAll(filepath.Join(other, "swap"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		commitFile(t, other, "swap/child", "inside dir\n")
+		run(t, other, "push", "-q")
+		if err := Sync(local, Options{Strategy: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, filepath.Join(local, "swap", "child")); got != "inside dir\n" {
+			t.Fatalf("swap/child = %q", got)
+		}
+
+		// Replace directory "swap/child" back with file "swap".
+		run(t, other, "rm", "-q", "swap/child")
+		commitFile(t, other, "swap", "back to file\n")
+		run(t, other, "push", "-q")
+		if err := Sync(local, Options{Strategy: "manual"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := readFile(t, filepath.Join(local, "swap")); got != "back to file\n" {
+			t.Fatalf("swap = %q", got)
+		}
+		if got := run(t, local, "status", "--porcelain"); got != "" {
+			t.Errorf("working tree not clean:\n%s", got)
+		}
+	})
+
+	t.Run("refuses to overwrite dirty tracked file", func(t *testing.T) {
+		local, remote := syncedClone(t)
+		pushFromOtherClone(t, remote, "sway/config", "remote\n")
+		run(t, local, "fetch", "-q")
+		upstream := strings.TrimSpace(run(t, local, "rev-parse", "@{upstream}"))
+		// Simulate a concurrent edit made after committing.
+		writeTestFile(t, filepath.Join(local, "sway", "config"), "concurrent edit\n")
+
+		err := updateBranch(local, upstream)
+		if err == nil || !strings.Contains(err.Error(), "would be overwritten") {
+			t.Fatalf("got %v, want overwrite protection error", err)
+		}
+		if got := readFile(t, filepath.Join(local, "sway", "config")); got != "concurrent edit\n" {
+			t.Errorf("local edit was clobbered: %q", got)
+		}
+	})
+
+	t.Run("refuses to overwrite untracked file", func(t *testing.T) {
+		local, remote := syncedClone(t)
+		pushFromOtherClone(t, remote, "ignored.conf", "remote\n")
+		run(t, local, "fetch", "-q")
+		upstream := strings.TrimSpace(run(t, local, "rev-parse", "@{upstream}"))
+		writeTestFile(t, filepath.Join(local, "ignored.conf"), "local untracked\n")
+
+		err := updateBranch(local, upstream)
+		if err == nil || !strings.Contains(err.Error(), "untracked file") {
+			t.Fatalf("got %v, want untracked file protection error", err)
+		}
+		if got := readFile(t, filepath.Join(local, "ignored.conf")); got != "local untracked\n" {
+			t.Errorf("untracked file was clobbered: %q", got)
+		}
+	})
 }
 
 // captureOutput runs f and returns what it wrote to standard output and error.
