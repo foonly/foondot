@@ -1,6 +1,12 @@
 # Changelog
 
-### 1.0.3 (2026-12-01)
+### 1.0.4 (2026-12-01)
+
+#### Bug Fixes
+
+- git: replace pulled files atomically during sync (7fb29e0)
+
+### v1.0.3 (2026-12-01)
 
 #### Bug Fixes
 
